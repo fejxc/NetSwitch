@@ -10,8 +10,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
     private var config = AppConfig.load()
     private var monitor: NWPathMonitor?
-    private let monitorQueue = DispatchQueue(label: "com.user.netswitch.monitor")
-    private let probeQueue = DispatchQueue(label: "com.user.netswitch.probe")
+    private let monitorQueue = DispatchQueue(label: "com.user.netswitch.monitor", qos: .utility)
+    private let probeQueue = DispatchQueue(label: "com.user.netswitch.probe", qos: .utility)
+
+    private var pendingWorkItem: DispatchWorkItem?
+    private var lastPathFingerprint: String = ""
+    private var lastSymbolName: String = ""
+    private var lastTooltip: String = ""
 
     private var isChecking = false
     private var lastSwitchDate: Date = .distantPast
@@ -36,10 +41,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         configureNotifications()
         startNetworkMonitor()
 
-        NSWorkspace.shared.notificationCenter.addObserver(
+        let nc = NSWorkspace.shared.notificationCenter
+        nc.addObserver(
             self,
             selector: #selector(handleWake),
             name: NSWorkspace.didWakeNotification,
+            object: nil
+        )
+        nc.addObserver(
+            self,
+            selector: #selector(handleSleep),
+            name: NSWorkspace.willSleepNotification,
             object: nil
         )
 
@@ -48,6 +60,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        pendingWorkItem?.cancel()
         monitor?.cancel()
         NSWorkspace.shared.notificationCenter.removeObserver(self)
     }
@@ -110,6 +123,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
                 symbolName = "wifi"
                 tooltip = "NetSwitch — 当前: \(location)"
             }
+            if symbolName == self.lastSymbolName && tooltip == self.lastTooltip {
+                return
+            }
+            self.lastSymbolName = symbolName
+            self.lastTooltip = tooltip
             if let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: tooltip) {
                 img.isTemplate = true
                 button.image = img
@@ -265,6 +283,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         let mon = NWPathMonitor(requiredInterfaceType: .wifi)
         mon.pathUpdateHandler = { [weak self] path in
             guard let self = self else { return }
+            let gateways = path.gateways.map { $0.debugDescription }.sorted().joined(separator: ",")
+            let ifaces = path.availableInterfaces.map { $0.name }.sorted().joined(separator: ",")
+            let fingerprint = "\(path.status)|\(ifaces)|\(gateways)"
+            if fingerprint == self.lastPathFingerprint {
+                return
+            }
+            self.lastPathFingerprint = fingerprint
             if path.status == .satisfied {
                 self.scheduleEvaluation(delay: 2.0, reason: "Wi-Fi 网络变化")
             }
@@ -273,14 +298,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         monitor = mon
     }
 
+    @objc private func handleSleep() {
+        pendingWorkItem?.cancel()
+        pendingWorkItem = nil
+    }
+
     @objc private func handleWake() {
+        lastPathFingerprint = ""
         scheduleEvaluation(delay: 3.0, reason: "系统唤醒")
     }
 
     private func scheduleEvaluation(delay: TimeInterval, reason: String, force: Bool = false) {
-        probeQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
+        pendingWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
             self?.evaluateAndSwitch(reason: reason, force: force)
         }
+        pendingWorkItem = item
+        probeQueue.asyncAfter(deadline: .now() + delay, execute: item)
     }
 
     private func evaluateAndSwitch(reason: String, force: Bool) {
@@ -290,25 +324,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             return
         }
 
+        let expectedMAC = config.sideRouterMAC.trimmingCharacters(in: .whitespacesAndNewlines)
+        if expectedMAC.isEmpty {
+            lastProbeSummary = "未配置旁路由 MAC"
+            return
+        }
+
         isChecking = true
         defer { isChecking = false }
 
-        let snap = NetworkManager.shared.getInterfaceSnapshot(
-            interface: config.wifiInterface,
-            serviceName: config.wifiServiceName
-        )
-        guard snap.isActive else {
+        // Zero-fork in-process check for Wi-Fi link & IPv4 address
+        let link = NetworkManager.shared.getInterfaceIPv4(interface: config.wifiInterface)
+        guard link.isActive else {
             lastProbeSummary = "Wi-Fi 未连接"
             return
         }
-        guard !snap.ipAddress.isEmpty, snap.ipAddress != "未连接", snap.ipAddress != "正在获取…" else {
+        guard let currentIP = link.ip, !currentIP.isEmpty else {
             return
         }
 
+        let currentLoc = NetworkManager.shared.getCurrentLocation()
+        lastCurrentLocation = currentLoc
+
+        // Only retry twice when leaving home location to avoid false fallback on transient drops
+        let retries = (currentLoc == config.homeLocation) ? 2 : 1
         let probe = NetworkManager.shared.probeRouter(
             ip: config.sideRouterIP,
-            expectedMAC: config.sideRouterMAC,
-            retries: 2
+            expectedMAC: expectedMAC,
+            retries: retries
         )
 
         if probe.matchesExpected {
@@ -318,9 +361,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         } else {
             lastProbeSummary = "不在线"
         }
-
-        let currentLoc = NetworkManager.shared.getCurrentLocation()
-        lastCurrentLocation = currentLoc
 
         guard config.autoSwitchEnabled || force else {
             updateStatusIcon(location: currentLoc)
@@ -340,7 +380,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         }
 
         lastSwitchDate = Date()
-        LogStore.shared.append("[\(reason)] 切换位置: '\(currentLoc)' -> '\(targetLoc)' (ip=\(snap.ipAddress), 旁路由=\(lastProbeSummary))")
+        LogStore.shared.append("[\(reason)] 切换位置: '\(currentLoc)' -> '\(targetLoc)' (ip=\(currentIP), 旁路由=\(lastProbeSummary))")
         if NetworkManager.shared.switchLocation(to: targetLoc) {
             lastCurrentLocation = targetLoc
             updateStatusIcon(location: targetLoc)

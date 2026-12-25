@@ -1,10 +1,11 @@
 import Foundation
+import Darwin
 
 final class LogStore {
     static let shared = LogStore()
 
     let logURL: URL
-    private let queue = DispatchQueue(label: "com.user.netswitch.log")
+    private let queue = DispatchQueue(label: "com.user.netswitch.log", qos: .background)
     private let formatter: DateFormatter
 
     private init() {
@@ -53,6 +54,9 @@ final class LogStore {
     }
 
     private func trimIfNeeded() {
+        let attrs = try? FileManager.default.attributesOfItem(atPath: logURL.path)
+        let fileSize = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+        guard fileSize > 64 * 1024 else { return }
         guard let text = try? String(contentsOf: logURL, encoding: .utf8) else { return }
         let lines = text.split(separator: "\n", omittingEmptySubsequences: true)
         if lines.count > 300 {
@@ -183,15 +187,45 @@ final class NetworkManager {
         return true
     }
 
+    /// Zero-fork in-process check using POSIX getifaddrs().
+    func getInterfaceIPv4(interface: String) -> (isActive: Bool, ip: String?) {
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else {
+            return (false, nil)
+        }
+        defer { freeifaddrs(ifaddr) }
+
+        var isActive = false
+        var ip: String?
+        var ptr: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = ptr {
+            let info = current.pointee
+            let name = String(cString: info.ifa_name)
+            if name == interface {
+                let flags = Int32(info.ifa_flags)
+                if (flags & IFF_UP) != 0 && (flags & IFF_RUNNING) != 0 {
+                    isActive = true
+                }
+                if let addr = info.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET) {
+                    var hostname = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                    var sin = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+                    if inet_ntop(AF_INET, &sin.sin_addr, &hostname, socklen_t(INET_ADDRSTRLEN)) != nil {
+                        ip = String(cString: hostname)
+                    }
+                }
+            }
+            ptr = info.ifa_next
+        }
+        return (isActive, ip)
+    }
+
     func getInterfaceSnapshot(interface: String, serviceName: String) -> InterfaceSnapshot {
         var snap = InterfaceSnapshot()
 
-        let ifRes = Shell.run("/sbin/ifconfig", [interface])
-        snap.isActive = ifRes.status == 0 && ifRes.output.contains("status: active")
-
-        let ipRes = Shell.run("/usr/sbin/ipconfig", ["getifaddr", interface])
-        if ipRes.status == 0, !ipRes.output.isEmpty {
-            snap.ipAddress = ipRes.output
+        let link = getInterfaceIPv4(interface: interface)
+        snap.isActive = link.isActive
+        if let ip = link.ip, !ip.isEmpty {
+            snap.ipAddress = ip
         } else {
             snap.ipAddress = snap.isActive ? "正在获取…" : "未连接"
         }
